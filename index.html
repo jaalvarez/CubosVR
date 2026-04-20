@@ -1,0 +1,215 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+    <meta charset="UTF-8">
+    <title>VR Cognitive Game MVP</title>
+    <style>
+        body { margin: 0; overflow: hidden; background-color: #87CEEB; }
+        #info { position: absolute; top: 10px; width: 100%; text-align: center; color: white; font-family: sans-serif; pointer-events: none; text-shadow: 1px 1px 2px black; }
+    </style>
+</head>
+<body>
+    <div id="info">Juego VR Analítico - Cargando...</div>
+
+    <script type="module">
+        import * as THREE from 'https://unpkg.com/three@0.160.0/build/three.module.js';
+        import { VRButton } from 'https://unpkg.com/three@0.160.0/examples/jsm/webxr/VRButton.js';
+
+        // --- 1. CONFIGURACIÓN BÁSICA ---
+        const scene = new THREE.Scene();
+        scene.background = new THREE.Color( 0x87CEEB ); // Cielo
+        const camera = new THREE.PerspectiveCamera( 50, window.innerWidth / window.innerHeight, 0.1, 50 );
+        camera.position.set( 0, 1.6, 3 ); // Altura media humana
+
+        const renderer = new THREE.WebGLRenderer( { antialias: true } );
+        renderer.setSize( window.innerWidth, window.innerHeight );
+        renderer.xr.enabled = true;
+        document.body.appendChild( renderer.domElement );
+        document.body.appendChild( VRButton.createButton( renderer ) );
+
+        // Luces
+        scene.add( new THREE.HemisphereLight( 0x606060, 0x404040 ) );
+        const light = new THREE.DirectionalLight( 0xffffff );
+        light.position.set( 1, 1, 1 ).normalize();
+        scene.add( light );
+
+        // Entorno (Suelo y "Árboles")
+        const floorGeometry = new THREE.PlaneGeometry( 20, 20 );
+        const floorMaterial = new THREE.MeshLambertMaterial( { color: 0x228B22 } );
+        const floor = new THREE.Mesh( floorGeometry, floorMaterial );
+        floor.rotation.x = - Math.PI / 2;
+        scene.add( floor );
+
+        function createTree(x, z) {
+            const trunk = new THREE.Mesh(new THREE.CylinderGeometry(0.2, 0.2, 1), new THREE.MeshLambertMaterial({color: 0x8B4513}));
+            trunk.position.set(x, 0.5, z);
+            const leaves = new THREE.Mesh(new THREE.ConeGeometry(1, 2), new THREE.MeshLambertMaterial({color: 0x006400}));
+            leaves.position.set(x, 2, z);
+            scene.add(trunk); scene.add(leaves);
+        }
+        createTree(-3, -4); createTree(3, -4);
+
+        // --- 2. SISTEMA DE MÉTRICAS ---
+        let gameActive = true;
+        let sessionData = {
+            session_info: { duration_seconds: 60, start_time: Date.now() },
+            event_log: []
+        };
+        const clock = new THREE.Clock();
+        let timeElapsed = 0;
+
+        function logEvent(type, details) {
+            if(!gameActive) return;
+            sessionData.event_log.push({ time: timeElapsed.toFixed(2), event_type: type, ...details });
+        }
+
+        // --- 3. MANDOS Y COLORES ---
+        const colors = [0xff0000, 0x0000ff, 0xffff00]; // Rojo, Azul, Amarillo
+        const colorNames = ['Rojo', 'Azul', 'Amarillo'];
+
+        function buildController() {
+            const geometry = new THREE.BoxGeometry( 0.3, 0.3, 0.3 );
+            // Material semitransparente para ver dentro
+            const material = new THREE.MeshPhongMaterial( { color: colors[0], transparent: true, opacity: 0.7 } );
+            const mesh = new THREE.Mesh( geometry, material );
+            mesh.userData.colorIndex = 0;
+            return mesh;
+        }
+
+        const controller1 = renderer.xr.getController( 0 );
+        const box1 = buildController();
+        controller1.add( box1 );
+        scene.add( controller1 );
+
+        const controller2 = renderer.xr.getController( 1 );
+        const box2 = buildController();
+        controller2.add( box2 );
+        scene.add( controller2 );
+
+        // Motricidad fina: Cambiar color al pulsar gatillo
+        function onSelectStart( event ) {
+            const controller = event.target;
+            const box = controller.children[0];
+            box.userData.colorIndex = (box.userData.colorIndex + 1) % colors.length;
+            box.material.color.setHex(colors[box.userData.colorIndex]);
+            logEvent("trigger_press", { hand: controller === controller1 ? "left" : "right", new_color: colorNames[box.userData.colorIndex] });
+        }
+
+        controller1.addEventListener( 'selectstart', onSelectStart );
+        controller2.addEventListener( 'selectstart', onSelectStart );
+
+        // --- 4. MECÁNICAS DE JUEGO (Spawning y Colisiones) ---
+        let activeObjects = [];
+        let spawnTimer = 0;
+        let spawnRate = 2.0; // Segundos entre frutas (DDA ajustará esto)
+
+        function spawnObject() {
+            const isDistractor = Math.random() > 0.8; // 20% de probabilidad de intruso
+            const geometry = isDistractor ? new THREE.DodecahedronGeometry(0.15) : new THREE.SphereGeometry( 0.15, 16, 16 );
+            const colorIdx = Math.floor(Math.random() * colors.length);
+            const material = new THREE.MeshPhongMaterial( { color: isDistractor ? 0x555555 : colors[colorIdx] } );
+            const obj = new THREE.Mesh( geometry, material );
+            
+            // Posición: Izquierda (-1), Centro (0), Derecha (1)
+            const lanes = [-1.2, 0, 1.2];
+            const originIdx = Math.floor(Math.random() * 3);
+            
+            obj.position.set(lanes[originIdx], 3, -2); // Aparecen arriba y al frente
+            obj.userData = { 
+                isDistractor: isDistractor, 
+                colorHex: colors[colorIdx],
+                colorName: isDistractor ? 'Gris' : colorNames[colorIdx],
+                origin: originIdx === 0 ? 'Izquierda' : (originIdx === 1 ? 'Centro' : 'Derecha')
+            };
+            
+            scene.add(obj);
+            activeObjects.push(obj);
+            logEvent("spawn", { is_distractor: isDistractor, color: obj.userData.colorName, origin: obj.userData.origin });
+        }
+
+        // --- 5. BUCLE PRINCIPAL ---
+        function checkCollisions() {
+            const controllers = [controller1, controller2];
+            const boxes = [box1, box2];
+
+            for (let i = activeObjects.length - 1; i >= 0; i--) {
+                const obj = activeObjects[i];
+                obj.position.y -= 0.02; // Velocidad de caída
+                obj.position.z += 0.005; // Ligero acercamiento al jugador
+
+                // Si cae al suelo
+                if (obj.position.y < 0) {
+                    logEvent("ignore", { item_color: obj.userData.colorName, was_distractor: obj.userData.isDistractor });
+                    scene.remove(obj);
+                    activeObjects.splice(i, 1);
+                    continue;
+                }
+
+                // Detección de colisión (distancia simple)
+                for (let j = 0; j < 2; j++) {
+                    const controllerPos = new THREE.Vector3().setFromMatrixPosition(controllers[j].matrixWorld);
+                    if (obj.position.distanceTo(controllerPos) < 0.3) { // 0.3 = radio aprox del cubo
+                        const isCorrectColor = obj.userData.colorHex === colors[boxes[j].userData.colorIndex];
+                        const hand = j === 0 ? "left" : "right";
+                        
+                        logEvent("catch", { 
+                            success: !obj.userData.isDistractor && isCorrectColor, 
+                            is_distractor: obj.userData.isDistractor,
+                            hand: hand
+                        });
+
+                        // Feedback visual muy básico
+                        obj.material.color.setHex(0xffffff); 
+                        scene.remove(obj);
+                        activeObjects.splice(i, 1);
+                        break; 
+                    }
+                }
+            }
+        }
+
+        function exportJSON() {
+            const dataStr = "data:text/json;charset=utf-8," + encodeURIComponent(JSON.stringify(sessionData, null, 2));
+            const downloadAnchorNode = document.createElement('a');
+            downloadAnchorNode.setAttribute("href",     dataStr);
+            downloadAnchorNode.setAttribute("download", "sesion_vr_" + Date.now() + ".json");
+            document.body.appendChild(downloadAnchorNode); // Requerido para Firefox
+            downloadAnchorNode.click();
+            downloadAnchorNode.remove();
+        }
+
+        renderer.setAnimationLoop( function () {
+            const delta = clock.getDelta();
+            timeElapsed += delta;
+
+            if (gameActive) {
+                document.getElementById('info').innerText = `Tiempo: ${timeElapsed.toFixed(0)}s / 60s`;
+                
+                spawnTimer += delta;
+                if (spawnTimer >= spawnRate) {
+                    spawnObject();
+                    spawnTimer = 0;
+                }
+
+                checkCollisions();
+
+                // Fin del juego a los 60 segundos
+                if (timeElapsed >= 60) {
+                    gameActive = false;
+                    document.getElementById('info').innerText = "¡Sesión Finalizada! Descargando datos...";
+                    exportJSON();
+                }
+            }
+
+            renderer.render( scene, camera );
+        });
+
+        window.addEventListener( 'resize', onWindowResize, false );
+        function onWindowResize() {
+            camera.aspect = window.innerWidth / window.innerHeight;
+            camera.updateProjectionMatrix();
+            renderer.setSize( window.innerWidth, window.innerHeight );
+        }
+    </script>
+</body>
+</html>
